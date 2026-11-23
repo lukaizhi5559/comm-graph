@@ -364,6 +364,13 @@ Available skills:
 - synthesize: {} — final summary step (always last).
 - shell.run: {command} — local shell command.
 - fs.read: {path} — read a local file (writes go through edit.agent/shell.run).
+- image.analyze: {filePath, query?} — send a local image file (.png/.jpg/…) to
+  a vision model; the ONLY way to see what an image SHOWS (shell/read tools
+  return metadata, not content). A task whose needed data lives inside an
+  attached/screenshot image MUST run image.analyze BEFORE the action step —
+  then the action step consumes the analysis via {{prev_stdout}} or
+  {{LAST_SUCCESSFUL}} refs (screen.task is a pure-vision UI driver and cannot
+  open files; never put a file path or [File:] tag inside its prompt).
 - doc.read: {path} — extract text from documents (pdf/docx/xlsx/pptx/…) —
   ALWAYS prefer this over shell CLIs like pandoc/pdftotext for documents.
 - edit.agent: {goal} — edit project files.
@@ -1104,6 +1111,7 @@ function _toolArg(raw) {
 }
 
 const COMMAND_SERVICE_PORT = parseInt(process.env.COMMAND_SERVICE_PORT || '3007', 10);
+const SCREEN_INTEL_PORT = parseInt(process.env.SCREEN_INTEL_PORT || '3008', 10);
 const COMMAND_API_KEY = process.env.MCP_COMMAND_API_KEY || process.env.MCP_API_KEY || '';
 
 async function _toolMediaResolve(query) {
@@ -1263,12 +1271,28 @@ async function _toolScreenRead(_focus) {
   // monitor attributes captures to whatever window held focus (the overlay,
   // Devin, a hidden Chrome utility window), which is why "look at my screen"
   // kept answering "I can't see it". Use it for the cheap app/url header but
-  // get the body from the deterministic lane's live read: frontmost-app
-  // detect → browser scan_page (real DOM text) → live OCR, overlay hidden.
+  // get the body from a CAPTURE-ONLY read: /screen/parse returns the
+  // frontmost window's AX+OCR elements (ThinkDrop windows excluded at
+  // capture). NEVER app.agent read_screen — its browser scan_page lane is a
+  // clipboard scrape that types Cmd+L/Cmd+A/Cmd+F/Escape into the user's
+  // live app (observed: a planning grill drove chords into Calendar).
   const ctx = await screenContext().catch(() => null);
-  const res = _skillEnvelope(await _postJson(COMMAND_SERVICE_PORT, '/command.automate', {
-    payload: { skill: 'app.agent', args: { action: 'read_screen' } },
-  }, COMMAND_API_KEY, 25000));
+  let res = null;
+  try {
+    const raw = await _postJson(SCREEN_INTEL_PORT, '/screen/parse', { display: 0, windowOnly: true }, null, 25000);
+    if (raw?.success !== false && raw?.elements?.length) {
+      const els = raw.elements
+        .filter(e => e?.label && String(e.label).trim().length > 1)
+        .sort((a, b) => ((a.bbox?.[1] || 0) - (b.bbox?.[1] || 0)) || ((a.bbox?.[0] || 0) - (b.bbox?.[0] || 0)));
+      const seen = new Set(); const lines = [];
+      for (const e of els) {
+        const l = String(e.label).trim();
+        if (!seen.has(l)) { seen.add(l); lines.push(l); }
+      }
+      res = { appName: raw.front_app, url: ctx?.url, windowTitle: ctx?.title, stdout: lines.join('\n'), via: 'screen.parse' };
+    }
+  } catch (_) {}
+  if (!res && ctx?.ocrText) res = { appName: ctx?.appName, url: ctx?.url, windowTitle: ctx?.title, stdout: ctx.ocrText, via: 'monitor' };
 
   const head = [];
   const appName = res?.appName || ctx?.appName;
@@ -1297,11 +1321,22 @@ async function _toolScreenRead(_focus) {
 
 async function _toolPageRead(_focus) {
   const res = _skillEnvelope(await _postJson(COMMAND_SERVICE_PORT, '/command.automate', {
-    payload: { skill: 'app.agent', args: { action: 'scan_page', sessionId: 'ext:default' } },
+    // extOnly — the OS fallback below it is a clipboard scrape that types
+    // chords into the user's live browser. Planning must never drive the
+    // physical UI; a failed ext read degrades to the capture lane instead.
+    payload: { skill: 'app.agent', args: { action: 'scan_page', sessionId: 'ext:default', extOnly: true } },
   }, COMMAND_API_KEY, 25000));
   if (!res) return `page.read failed: command-service unreachable (is it running on :${COMMAND_SERVICE_PORT}?).`;
   const text = String(res.content || res.stdout || res.text || '').trim();
-  if (!text || res.ok === false) return `page.read failed: ${res.error || 'no page text returned'} — the browser may have no real web tab active.`;
+  if (!text || res.ok === false) {
+    if (res?.error === 'ext_unavailable') {
+      // No extension session — degrade to the capture read (OCR of the
+      // frontmost window). Weaker than DOM text but truly non-mutating.
+      const cap = await _toolScreenRead(_focus).catch(() => null);
+      if (cap && !/^Screen read failed/i.test(cap)) return `page.read via screen capture (extension unavailable):\n${cap}`;
+    }
+    return `page.read failed: ${res.error || 'no page text returned'} — the browser may have no real web tab active.`;
+  }
   const cap = 6000;
   const trunc = text.length > cap ? `\n… (${text.length - cap} chars truncated — use page.eval with a selector for a scoped read)` : '';
   return `URL: ${res.url || '(unknown)'}\nPage text (${res.chars || text.length} chars${res.cached ? ', cached' : ''}):\n${text.slice(0, cap)}${trunc}`;

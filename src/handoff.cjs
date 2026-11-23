@@ -113,6 +113,9 @@ function _notifyMain(taskId, englishPrompt, agentId, source, originalPrompt, gue
       ...(planMeta && Array.isArray(planMeta.priorResults) && planMeta.priorResults.length
         ? { priorResults: planMeta.priorResults } : {}),
       ...(planMeta && planMeta.allowPlannerFallback ? { allowPlannerFallback: true } : {}),
+      // Loop-back re-dispatch — not a fresh user turn; main suppresses the
+      // feed's user-bubble echo for the replayed prompt.
+      ...(planMeta && planMeta.loopBack ? { loopBack: true } : {}),
       ...(planMeta && Array.isArray(planMeta.refs) && planMeta.refs.length
         ? { refs: planMeta.refs } : {}),
     });
@@ -319,48 +322,99 @@ async function _bakeUrlFirstArgs(steps, taskText) {
 const { skillEnvelope: _skillEnvelope } = require('../../shared/route-envelope.cjs');
 
 async function _compileTaskSteps(prompt, agentId, { conversationContext = null, sessionId = null, routeDecision = null, contextBodies = null } = {}) {
+  // ── UI-goal + plan-rules emit (runs BEFORE the skill-envelope gate) ──────
+  // nonSkillEnvelope flags (isImageAnalysis, isScreenFollowUp…) veto the
+  // whole compile — but an attachment-fed ACTION is still task-shaped, and
+  // the emit rows discriminate action-vs-query on facts, not the envelope
+  // (observed: "[File: shot.png] add songs to Spotify" → isImageAnalysis
+  // veto → needs_plan detour → planning grill typed chords into Calendar).
+  // An interactive-UI task belongs on ONE screen.task.agent step carrying
+  // the FULL prompt — the service_task template routes the same goal to the
+  // retired dom.act lane (observed: spotify playlist → url.first → dom.act).
+  const _interactiveUi =
+    /command_automate|app_automation|browser/.test(String(routeDecision?.taskType || ''))
+    && (String(routeDecision?.webAccessMode || '') === 'interactive'
+      || (Array.isArray(routeDecision?.interactiveActions) && routeDecision.interactiveActions.length > 0));
+  // Lexical UI evidence — interactive verb + named service (registered
+  // agent, retired browser descriptor, or a hostname/service-map hit).
+  // Matchers read turn-facts' userText, never the raw prompt (blob-safe).
+  const _lexicalUi = (() => {
+    let p = String(prompt || '');
+    try { p = require('../../shared/turn-facts.cjs').computeTurnFacts({ rawText: p }).userText || p; } catch (_) {}
+    const hasVerb = /\b(make|create|add|play|open|click|type|send|post|search|rename|delete|remove|upload|download|schedule|book|order|buy|reply|compose|fill|submit|follow|like|share|save|queue|shuffle|skip|pause|resume|mute|join|leave|accept|decline|sign|enable|disable|rename|edit|insert|select|scroll|drag|drop|hover|expand|collapse|capture|print|export|import|sync|install|launch|quit|organize|sort|filter|merge|split|highlight|format|translate|transcribe|summarize|record|listen|watch)\b/i.test(p);
+    if (!hasVerb) return false;
+    for (const { pattern } of AGENT_PATTERNS) { if (pattern.test(p)) return true; }
+    try {
+      const svcMap = require('../../shared/service-map.cjs');
+      const m = p.match(/\b([a-z0-9-]+\.(?:com|net|org|io|ai|app|dev|co|fm|tv|me))\b/i);
+      if (m && svcMap.serviceForUrl(`https://${m[1]}`)) return true;
+    } catch (_) {}
+    return false;
+  })();
+  // Classifier-abstain fallback — an 'ambiguous'/empty taskType with an
+  // affirmative lane still carries structural evidence. Without this, a
+  // classifier miss skips compile → stepgen shreds the goal →
+  // no_skill_coverage → the task detours through the planning lane
+  // (observed: "make a playlist … on spotify" parked on a plan card).
+  const _tt = String(routeDecision?.taskType || '');
+  const _uiFallback = !_interactiveUi && (!_tt || /^(ambiguous|app_automation|command_automate)$/.test(_tt))
+    && _lexicalUi;
+  let _uiPrompt = null;
+  try {
+    const { computePlanFacts, applyEmitRules, applyRepairRules } = require('../../shared/plan-rules.cjs');
+    let _facts = computePlanFacts({ message: prompt, routeDecision, interactiveUi: _interactiveUi || _uiFallback || null });
+    // Attachment-fed action under a vetoed envelope — facts.interactiveUi
+    // falls back to lexical evidence (verb + named target) when the
+    // envelope abstains; a pure "describe this image" query emits nothing.
+    if (_facts.interactiveUi) {
+      // Pre-emit enhancement — emitted plans never reach the stategraph's
+      // enhancePrompt node (prebuilt-plan skip), but the spec is exactly
+      // what screen.task needs: terse prompts get SURFACE/MECHANISM/
+      // TERMINATION slots before the emit sees them. Same node, same log —
+      // the gate flips from skipped:prebuilt-plan to enhanced here.
+      try {
+        const enhancePrompt = require('../../stategraph-module/src/nodes/enhancePrompt.js');
+        const { _llmBackend } = require('./route-decision.cjs');
+        const _enh = await enhancePrompt({ message: prompt, resolvedMessage: prompt,
+          _taskClassification: routeDecision || {}, llmBackend: _llmBackend,
+          sessionId, logger });
+        if (_enh?.resolvedMessage && _enh.resolvedMessage !== prompt) {
+          prompt = _enh.resolvedMessage;
+          _facts = computePlanFacts({ message: prompt, routeDecision, interactiveUi: true });
+        }
+      } catch (_enhErr) {
+        logger.info(`[Handoff] pre-emit enhance skipped — ${_enhErr.message}`);
+      }
+      // Open-vs-navigate is a judgment, not a regex — 'my open sheet'
+      // claims the surface exists; only a verdict suppresses URL-first.
+      if (_facts.openDocLex) {
+        try {
+          const { confirmJudgment } = require('./decision.cjs');
+          _facts.openDoc = await confirmJudgment({
+            site: 'emit.open_doc',
+            question: 'Is the user referring to a document or surface that is already open on screen, rather than asking to open or navigate to one?',
+            state: String(_facts.userText || '').slice(0, 600),
+          });
+        } catch (_) { _facts.openDoc = null; }
+      }
+      const _emit = applyEmitRules(_facts);
+      if (_emit) {
+        logger.info(`[Handoff] plan-rule ${_emit.ruleId} → ${_emit.steps.length} step(s)${_facts.emitEvidence ? ` [${_facts.emitEvidence}]` : ''}${_uiFallback && !_interactiveUi ? ' [classifier-abstain fallback]' : ''}`);
+        return _emit.steps;
+      }
+      _uiPrompt = applyRepairRules(_facts, { steps: [{ skill: 'screen.task.agent', args: { prompt: String(prompt || '').trim() } }] }).steps[0].args.prompt;
+    }
+  } catch (_ruleErr) {
+    logger.info(`[Handoff] plan-rules emit skipped — ${_ruleErr.message}`);
+  }
   if (!_skillEnvelope(routeDecision)) {
     logger.info(`[Handoff] compile skipped — no affirmative task signal (taskType=${routeDecision?.taskType || 'null'} suggestedIntent=${routeDecision?.suggestedIntent || 'null'})`);
     return null;
   }
   try {
-    // ── UI-goal detection (runs BEFORE deterministic templates) ───────────
-    // An interactive-UI task (create/add/click/type against an app or page)
-    // belongs on ONE screen.task.agent step carrying the FULL prompt — the
-    // service_task template routes the same goal to the retired dom.act lane
-    // (observed: spotify playlist task compiled to url.first → dom.act).
-    const _interactiveUi =
-      /command_automate|app_automation|browser/.test(String(routeDecision?.taskType || ''))
-      && (String(routeDecision?.webAccessMode || '') === 'interactive'
-        || (Array.isArray(routeDecision?.interactiveActions) && routeDecision.interactiveActions.length > 0));
-    // Classifier-abstain fallback — an 'ambiguous'/empty taskType with an
-    // affirmative lane still carries structural evidence: a named service
-    // (registered OR retired browser descriptor) plus interactive verbs.
-    // Without this, a classifier miss skips compile → stepgen shreds the
-    // goal → no_skill_coverage → the task detours through the planning lane
-    // (observed: "make a playlist … on spotify" parked on a plan card).
-    const _tt = String(routeDecision?.taskType || '');
-    const _uiFallback = !_interactiveUi && (!_tt || /^(ambiguous|app_automation|command_automate)$/.test(_tt))
-      && (() => {
-        const p = String(prompt || '');
-        const hasVerb = /\b(make|create|add|play|open|click|type|send|post|search|rename|delete|remove|upload|download|schedule|book|order|buy|reply|compose|fill|submit|follow|like|share|save|queue|shuffle|skip|pause|resume|mute|join|leave|accept|decline|sign|enable|disable|rename|edit|insert|select|scroll|drag|drop|hover|expand|collapse|capture|print|export|import|sync|install|launch|quit|organize|sort|filter|merge|split|highlight|format|translate|transcribe|summarize|record|listen|watch)\b/i.test(p);
-        if (!hasVerb) return false;
-        // Named service — registered agent, retired browser descriptor, or a
-        // hostname/service-map hit. Anything else stays on the LLM path.
-        for (const { pattern } of AGENT_PATTERNS) { if (pattern.test(p)) return true; }
-        try {
-          const svcMap = require('../../shared/service-map.cjs');
-          const m = p.match(/\b([a-z0-9-]+\.(?:com|net|org|io|ai|app|dev|co|fm|tv|me))\b/i);
-          if (m && svcMap.serviceForUrl(`https://${m[1]}`)) return true;
-        } catch (_) {}
-        return false;
-      })();
-    if (_interactiveUi || _uiFallback) {
-      const _uiPrompt = String(prompt || '').trim();
-      if (_uiPrompt) {
-        logger.info(`[Handoff] deterministic UI compile → single screen.task step (${_uiPrompt.slice(0, 60)})${_uiFallback && !_interactiveUi ? ' [classifier-abstain fallback]' : ''}`);
-        return [{ skill: 'screen.task.agent', args: { prompt: _uiPrompt }, description: `Drive the UI: ${_uiPrompt.slice(0, 70)}` }];
-      }
+    if (_uiPrompt) {
+      logger.info(`[Handoff] deterministic UI compile → single screen.task step (${_uiPrompt.slice(0, 60)})${_uiFallback && !_interactiveUi ? ' [classifier-abstain fallback]' : ''}`);
+      return [{ skill: 'screen.task.agent', args: { prompt: _uiPrompt }, description: `Drive the UI: ${_uiPrompt.slice(0, 70)}` }];
     }
 
     // Deterministic templates before the LLM stepgen — a force-classified
@@ -518,14 +572,14 @@ function _releaseTask(taskId, agentIdHint) {
  * @param {object|null} [args.thoughtContext] - Proactive card being replied to { id, text, tag }
  * @returns {Promise<{ taskId: string, agentId: string|null, parked: boolean, waitingBehind: string|null }>}
  */
-async function execute({ englishPrompt, source, originalPrompt, detectedLanguage = null, guessedIntent, sessionId = null, userApproved = false, thoughtContext = null, planId = null, planTaskNum = null, planTask = false, preflightAuthBypass = null, agentId: pinnedAgentId = null, deterministicPlan = null, priorResults = null, refs = null, capabilityReason = null, routeDecision = null, allowPlannerFallback = false, conversationContext = null, contextBodies = null }) {
+async function execute({ englishPrompt, source, originalPrompt, detectedLanguage = null, guessedIntent, sessionId = null, userApproved = false, thoughtContext = null, planId = null, planTaskNum = null, planTask = false, preflightAuthBypass = null, agentId: pinnedAgentId = null, deterministicPlan = null, priorResults = null, refs = null, capabilityReason = null, routeDecision = null, allowPlannerFallback = false, conversationContext = null, contextBodies = null, loopBack = false }) {
   // Plan-dispatched tasks carry the task's canonical agentId so the lock key
   // is the shared session (google_*.agent → google.agent), not prompt text.
   const agentId = pinnedAgentId || detectAgent(englishPrompt);
   // allowPlannerFallback rides planMeta: a no_skill_coverage escalation the
   // user declines re-dispatches here with the flag so stategraph's coverage
   // gate lets the bounded planner run instead of looping back to planning.
-  const planMeta = (planId || allowPlannerFallback) ? { planId, planTaskNum, planTask, preflightAuthBypass, deterministicPlan, priorResults, refs, allowPlannerFallback } : null;
+  const planMeta = (planId || allowPlannerFallback || loopBack) ? { planId, planTaskNum, planTask, preflightAuthBypass, deterministicPlan, priorResults, refs, allowPlannerFallback, loopBack } : null;
   const isThought = source === 'proactive' && !planTask;
   const lockKey = _lockKeyFor(source, planTask, agentId);
 

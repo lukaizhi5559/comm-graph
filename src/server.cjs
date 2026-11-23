@@ -532,7 +532,14 @@ async function _handleLoopBack(body) {
       source: _lbTask?.source || 'text',
       sessionId: _lbSession,
       guessedIntent: _lbTask?.guessedIntent || null,
+      // Carry the original RouteDecision — without it the compile gate sees
+      // a null envelope and skips the emit rules a second time (observed:
+      // attachment-fed UI task fell through to the LLM path on re-dispatch).
+      routeDecision: _lbTask?.routeDecision || null,
       allowPlannerFallback: true,
+      // Loop-back, not a fresh user turn — the feed must not echo the prompt
+      // as a second user bubble (observed: seed prompt doubled in chat).
+      loopBack: true,
     }).catch(err => logger.warn('[Server] planner-fallback re-dispatch failed', { error: err?.message }));
     return;
   }
@@ -1829,7 +1836,11 @@ async function processMessage(args) {
   // ("555-0134", "Messages") that loses the pin must not dispatch as a new
   // task. Only short, verb-free replies count — a fresh task prompt like
   // "text my wife" still routes on its own merits.
-  if (!_resumePlanId && _openPlan && intent !== 6) {
+  if (!_resumePlanId && _openPlan
+      // An intent-6 via a NON-EXPLICIT source (force_prompt, complexity) is
+      // still an unanswered question's reply candidate — "just use browser"
+      // classified planning then re-hit the plan-offer gate and looped.
+      && (intent !== 6 || !_PLAN_OFFER_EXPLICIT.has(classifySource))) {
     const _ansText = String(classifyText || '').trim();
     // Answer-shaped only — verb-free phrases, route-option labels, ordinals
     // answer a pending question; a command with an action verb + new target
@@ -2226,7 +2237,15 @@ async function processMessage(args) {
         || (_openPlan && _openPlan.boundToSession === true && _openPlan.awaitingInput === true);
       const _notPlanShaped = !!_routeDecision
         && (_routeDecision.isFollowUp === true
-          || (!!_routeDecision.lane && _routeDecision.lane !== 'handoff'));
+          || (!!_routeDecision.lane && _routeDecision.lane !== 'handoff')
+          // Action envelope + a NAMED service + no plan evidence — a
+          // planning pick (force_prompt flake, capability_gap upgrade) on a
+          // concrete service task parks executable work on a plan offer.
+          // The screen.task lane drives any registered service; planning
+          // only survives when the ASK itself is plan-shaped (evidence
+          // above) — "add a row to my sheet" is an action, not a plan ask.
+          || (_routeDecision.lane === 'handoff'
+            && !!(_routeDecision.targetService || _routeDecision.service)));
       if (_notPlanShaped && !_planEvidence) {
         const _demoted = LANE_BY_INTENT[_routeDecision.lane] ?? 0;
         logger.info(`[Process] RouteDecision vetoes planning → ${_routeDecision.lane || 'handoff'}`, {
@@ -2278,8 +2297,11 @@ async function processMessage(args) {
       });
     // A resolved artifact referent suppresses the capability-gap reroute —
     // the delete/mutation target is already concrete (journal pin below);
-    // planning has nothing left to clarify.
-    if (gate?.planning && !_artifactRef) {
+    // planning has nothing left to clarify. A NAMED service in the envelope
+    // suppresses it too — the screen.task lane drives any registered
+    // service's UI; "add a row to my sheet" is executable, not a gap.
+    const _serviceNamed = !!(_routeDecision?.targetService || _routeDecision?.service);
+    if (gate?.planning && !_artifactRef && !_serviceNamed) {
       logger.info('[Process] capability-gap → planning lane', { reason: gate.planning, hints: (gate.hints || []).length });
       intent = 6; intentName = 'planning'; confidence = 0.9;
       classifySource = 'capability_gap';
