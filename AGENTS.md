@@ -39,6 +39,31 @@ not re-derive intent:
   seeded verdict. `planShape: 'single'` suppresses `no_skill_coverage`
   escalation: a single local deliverable runs the bounded planner instead of
   a named-plan grill.
+- **executionIntent is the corrected verdict.** `suggestedIntent` is the
+  classifier's semantic pick; `executionIntent` folds in the deterministic
+  post-conditions (resolved file/url referent → `command_automate`,
+  conversation-recall / possessive personal-fact → `memory_retrieve`,
+  scheduling → `command_automate`) at classification time. decomposePromptV2's
+  authoritative route prefers it; parseIntentV2's legacy overrides drift-check
+  against it (`[Node:ParseIntentV2] executionIntent drift` in
+  intent-classifier.log — a warn means the envelope missed a case; a quiet
+  soak means the overrides can be retired).
+- **Resolved surface is shared evidence, not per-node trivia.**
+  `stategraph-module/src/utils/liveSurface.js` owns the contract:
+  `liveSurface(state).block` feeds every prompt that can generate a user
+  question; `isIdentityResolved`/`isReferentIdentityQuestion`/`dropUnanswerableQuestions`
+  kill page/site/tab/URL/file-identity and tab-choice questions — the deictic
+  referent IS the active surface, so those asks are unanswerable-by-design
+  (observed twice: grill's "Which page are we summarizing comments from?" and
+  resolveAgent's "Which page would you like me to explain?", both while the
+  resolved URL sat in activeDocTarget). A bound ThinkDrop extension tab is
+  NOT required — `_priorScreenContext.url`/`activeDocTarget`/`activeBrowserUrl`
+  prove the same page via OS-level app tracking.
+- **Asks are filtered at the boundary.** `utils/askBoundary.js`
+  (`wrapGatherAnswer`) wraps `state.gatherAnswerCallback` once inside
+  `StateGraph.execute` with a `() => state` getter that sees current merged
+  state at every ask — no node can emit a resolved-referent question, even
+  one that never adopted the surface contract.
 - **Lexical layers are hints only.** `intentGuesser`, `classifier-fallback`,
   and guard regexes PROPOSE — a lane override on lexical evidence alone needs
   either the envelope's structural answer or a `confirmJudgment` verdict
@@ -147,3 +172,43 @@ by `_logConversationTurn`), `requestText` on in-memory turns (`_addTurn`).
 - Observed: a clarify asked "the YouTube notification rule, or just the
   emoji?" because history carried a pasted rule unscoped — the judgment saw
   the paste, not the ask.
+- Assistant turns persist their pending offer/question as
+  `metadata.offerText` (write-time `deriveOfferText`, shared/text-patterns)
+  — the assistant-side analog of `requestText`. Renderers emit a canonical
+  `Assistant offer: "…"` line and clip long turns head+tail (`_clipTurn`):
+  a pending offer is TRAILING text — bare-head truncation hid it from
+  `OFFER_RE`/offer-echo and the reply LLM (observed: "yes" → "I'm listening —
+  what would you like help with?"). Legacy rows fall back to the clipped
+  tail. Consent routing splits by offer shape: ANSWER offers
+  (`OFFER_ANSWER_RE` — walk-through/explain/tell-you) stay in general_quick;
+  ACTION offers hand off (`offer_consent_guard`).
+
+## instructionText — the channel rule covers the skill layer too
+
+The same instruction/data boundary exists downstream of routing.
+`shared/instruction-text.cjs` (`instructionText`/`dataTail`/`stripFilePaths`)
+is the skill + stategraph counterpart of `userText`/`requestText`:
+
+- A dispatched prompt mixes channels: the user's ask + appended payload
+  ("— use extracted data:\n<doc text>", "Extracted from attached image:",
+  `[File:]`/`[Resolved file path:]` chips).
+- Structural matchers read `instructionText(prompt)` ONLY — destination
+  tables (ui-plan `_destSetup`), clause splitters, entity extractors
+  (flow-cache), tutorial-query builders (screen.task `_originalAsk`),
+  retrieval queries (retrieveMemory BM25). Payload vocabulary read as
+  intent breaks everything downstream (observed: "vscode" inside a
+  doc-read resume → destination=VS Code → "opening Code" focus war; the
+  data tail → tutorial query carried the file path + resume body →
+  YouTube hijack; the path then became an entity typed into a form field;
+  BM25 query embedded the raw [File:] path → retrieval pollution).
+- `dataTail` is model-facing context — LLM prompts, never matchers.
+- Emits must keep actionable direction BEFORE the data-tail marker so it
+  survives the cut ("upload the attached file to file-upload fields — use
+  this extracted data:\n{{prev_stdout}}").
+- Token fast-paths fire only on anchored vocabulary, never bare intent
+  tokens — `LOG_FILE_ASK_RE` (shared/text-patterns) requires a `.log`
+  name, a "the X log(s)" noun phrase, or a retrieval verb before logs;
+  "log into" can't reach probeLog.
+- The incident-corpus layer (`test/fixtures/scenario-corpus.json` +
+  `scenario-corpus.test.js`) replays real pipeline failures through the
+  REAL derivers — add a JSON row per new incident.

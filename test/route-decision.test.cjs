@@ -42,14 +42,29 @@ check('browser + public_read + requiresDOM stays handoff',
   deriveLane({ taskType: 'browser', webAccessMode: 'public_read', requiresDOM: true }) === 'handoff');
 check('browser + public_read + interactiveActions stays handoff',
   deriveLane({ taskType: 'browser', webAccessMode: 'public_read', interactiveActions: ['click'] }) === 'handoff');
-check('browser + public_read + isFollowUp stays handoff',
-  deriveLane({ taskType: 'browser', webAccessMode: 'public_read', isFollowUp: true, followUpTarget: 'X' }) === 'handoff');
+// Resolved follow-up target is SERP-able — query-context prepends it
+// ("handshake AI … what does the test require"). Only an UNRESOLVED
+// referent must not hit a context-free SERP.
+check('browser + public_read + resolved followUpTarget → web_search',
+  deriveLane({ taskType: 'browser', webAccessMode: 'public_read', isFollowUp: true, followUpTarget: 'handshake AI' }) === 'web_search');
+check('browser + public_read + unresolved isFollowUp stays handoff',
+  deriveLane({ taskType: 'browser', webAccessMode: 'public_read', isFollowUp: true, followUpTarget: null }) === 'handoff');
 check('browser + public_read + isBrowseOnly stays handoff (nav task)',
   deriveLane({ taskType: 'browser', webAccessMode: 'public_read', isBrowseOnly: true }) === 'handoff');
 check('browser + interactive webAccessMode stays handoff',
   deriveLane({ taskType: 'browser', webAccessMode: 'interactive' }) === 'handoff');
 check('browser + public_read + unresolved resolution stays handoff',
   deriveLane({ taskType: 'browser', webAccessMode: 'public_read', resolution: 'needs_clarification' }) === 'handoff');
+// A live-document referent can never be a context-free SERP — the surface
+// is the bound tab/screen. Mirrors routeTable's !activeDocRef (observed:
+// "fill out this form on this page" + activeDocRef=url + a downgraded
+// public_read → SearchExpress SERP instead of a page form-fill).
+check('browser + public_read + activeDocRef=url stays handoff',
+  deriveLane({ taskType: 'browser', webAccessMode: 'public_read', activeDocRef: 'url' }) === 'handoff');
+check('browser + public_read + activeDocRef=file stays handoff',
+  deriveLane({ taskType: 'browser', webAccessMode: 'public_read', activeDocRef: 'file' }) === 'handoff');
+check('browser + public_read + screen_intelligence stays handoff',
+  deriveLane({ taskType: 'browser', webAccessMode: 'public_read', suggestedIntent: 'screen_intelligence' }) === 'handoff');
 check('browser + suggestedIntent web_search (no webAccessMode) → web_search',
   deriveLane({ taskType: 'browser', suggestedIntent: 'web_search', webAccessMode: null }) === 'web_search');
 check('browser + suggestedIntent web_search + targetService stays handoff',

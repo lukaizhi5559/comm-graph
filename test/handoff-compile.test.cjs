@@ -128,6 +128,48 @@ function check(name, cond) {
     handoff.complete(rr.taskId, null, 'done', 'test');
   }
 
+  // ── Unverified interactive claim → envelope mutation + emit honesty ────
+  // task_5efbf55a regression: "research george washington…write a doc in
+  // google docs" — the fail-safe minted interactive+[], the handoff verdict
+  // cleared a flag but routeDecision stayed interactive → plan-rules
+  // re-derived UI evidence from the poisoned envelope → single_screen_goal
+  // compiled a UI takeover. The verdict now mutates the envelope; genuine
+  // UI halves recover through lexical evidence (multi_lane_compose).
+  {
+    const decisionMod = require('../src/decision.cjs');
+    const routeDecisionMod = require('../src/route-decision.cjs');
+    const _origAsk = decisionMod.askDecision;
+    const _origBackend = routeDecisionMod._llmBackend;
+    // Verdict-0 stubs — boundedDecision tries askDecision/local then the
+    // remote llmBackend binary; DECISION_LOCAL governs which leg answers,
+    // so both legs return '0' deterministically.
+    decisionMod.askDecision = async () => '0';
+    routeDecisionMod._llmBackend = {
+      generateAnswer: async (_p, _o, g = {}) => (g.maxTokens === 1 ? '0' : ''),
+    };
+    try {
+      const rd1 = { taskType: 'browser', webAccessMode: 'interactive', interactiveActions: [], targetService: null };
+      const s1 = await handoff._compileTaskSteps(
+        'look online and see what the handshake code signal test requires',
+        null, { sessionId: 'test-session', routeDecision: rd1 });
+      check('verdict-0 mutates envelope → public_read + []',
+        rd1.webAccessMode === 'public_read' && (!Array.isArray(rd1.interactiveActions) || rd1.interactiveActions.length === 0));
+      check('pure lookup → compile declines (nonSkill)', s1 === null);
+
+      const rd2 = { taskType: 'browser', webAccessMode: 'interactive', interactiveActions: [], targetService: 'google_docs' };
+      const s2 = await handoff._compileTaskSteps(
+        'Do some research on george washington who he is what did etc. and write up a doc in google docs for me',
+        null, { sessionId: 'test-session', routeDecision: rd2 });
+      const skills = (s2 || []).map(s => s.skill);
+      check('research+doc → multi-lane recipe (web.agent + screen.task, not a single-screen takeover)',
+        skills.includes('web.agent') && skills.includes('screen.task.agent') && skills.includes('synthesize'));
+      check('envelope still mutated (unverified claim recorded)', rd2.webAccessMode === 'public_read');
+    } finally {
+      decisionMod.askDecision = _origAsk;
+      routeDecisionMod._llmBackend = _origBackend;
+    }
+  }
+
   server.close();
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);

@@ -126,7 +126,10 @@ function isPublicWebResearch(tc) {
     && !tc.targetService
     && tc.requiresDOM !== true
     && noActions
-    && tc.isFollowUp !== true
+    // A RESOLVED follow-up target is SERP-able — query-context.cjs prepends
+    // it to the query ("handshake AI what does the test require"). Only an
+    // UNRESOLVED referent ("search for it") must not hit a context-free SERP.
+    && (tc.isFollowUp !== true || !!tc.followUpTarget)
     && tc.needsClarification !== true
     && tc.isRecurring !== true
     && tc.isBrowseOnly !== true
@@ -134,6 +137,13 @@ function isPublicWebResearch(tc) {
     && !tc.isScreenFollowUp && !tc.needsFreshScreen && !tc.isAppUiInspection
     && !tc.isSpatialAnalysis && !tc.isImageAnalysis && !tc.isConversationRecall
     && !tc.isActivityQuery
+    // A live-document referent ("on this page", "this form") can NEVER be a
+    // context-free SERP — the surface is the bound tab/screen. Mirrors the
+    // graph-side routeTable rule which already excludes activeDocRef
+    // (observed: "fill out this form on this page" + activeDocRef=url +
+    // downgraded public_read → SERP instead of a page form-fill). A
+    // screen_intelligence pick is the same signal.
+    && !tc.activeDocRef && tc.suggestedIntent !== 'screen_intelligence'
     && (!tc.resolution || tc.resolution === 'resolved');
 }
 

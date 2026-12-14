@@ -331,17 +331,50 @@ async function _compileTaskSteps(prompt, agentId, { conversationContext = null, 
   // An interactive-UI task belongs on ONE screen.task.agent step carrying
   // the FULL prompt — the service_task template routes the same goal to the
   // retired dom.act lane (observed: spotify playlist → url.first → dom.act).
-  const _interactiveUi =
+  const _envInteractive = String(routeDecision?.webAccessMode || '') === 'interactive';
+  const _envActions = Array.isArray(routeDecision?.interactiveActions) && routeDecision.interactiveActions.length > 0;
+  let _interactiveUi =
     /command_automate|app_automation|browser/.test(String(routeDecision?.taskType || ''))
-    && (String(routeDecision?.webAccessMode || '') === 'interactive'
-      || (Array.isArray(routeDecision?.interactiveActions) && routeDecision.interactiveActions.length > 0));
+    && (_envInteractive || _envActions);
+  // Unverified interactive claim — 'interactive' with ZERO actions means the
+  // classifier asserted a browser session on no evidence. A dispatch-baked
+  // screen.task.agent plan bypasses every in-graph correction (observed:
+  // "look online…handshake test" → interactive+[] → ~4-min UI takeover).
+  // Same binary verdict the envelope producer + graph now run; keep on error.
+  if (_interactiveUi && _envInteractive && !_envActions) {
+    try {
+      const { confirmWebAccessMode } = require('../../stategraph-module/src/utils/webAccessConfirm.js');
+      const { askDecision } = require('./decision.cjs');
+      const { _llmBackend } = require('./route-decision.cjs');
+      const _v = await confirmWebAccessMode({
+        userMessage: prompt, llmBackend: _llmBackend || null, logger,
+        askDecision: typeof askDecision === 'function' ? askDecision : null,
+        extSessions: await _extSessions().catch(() => []),
+        site: 'handoff.compileUi',
+      });
+      if (_v === 0) {
+        logger.info(`[Handoff] unverified interactive claim (interactive+[]) → downgrading UI evidence: "${String(prompt).slice(0, 70)}"`);
+        _interactiveUi = false;
+        // Mutate the envelope too — a cleared flag alone re-derives
+        // 'interactive' downstream (envUi reads routeDecision; observed:
+        // "research george washington…write a doc" → downgrade →
+        // computePlanFacts saw interactive+[] anyway → single_screen_goal
+        // still emitted). The serialized handoff envelope and the
+        // nonSkillEnvelope check consume the same object.
+        if (routeDecision && typeof routeDecision === 'object') {
+          routeDecision.webAccessMode = 'public_read';
+          routeDecision.interactiveActions = [];
+        }
+      }
+    } catch (_) { /* fail-safe — keep the claim */ }
+  }
   // Lexical UI evidence — interactive verb + named service (registered
   // agent, retired browser descriptor, or a hostname/service-map hit).
   // Matchers read turn-facts' userText, never the raw prompt (blob-safe).
   const _lexicalUi = (() => {
     let p = String(prompt || '');
     try { p = require('../../shared/turn-facts.cjs').computeTurnFacts({ rawText: p }).userText || p; } catch (_) {}
-    const hasVerb = /\b(make|create|add|play|open|click|type|send|post|search|rename|delete|remove|upload|download|schedule|book|order|buy|reply|compose|fill|submit|follow|like|share|save|queue|shuffle|skip|pause|resume|mute|join|leave|accept|decline|sign|enable|disable|rename|edit|insert|select|scroll|drag|drop|hover|expand|collapse|capture|print|export|import|sync|install|launch|quit|organize|sort|filter|merge|split|highlight|format|translate|transcribe|summarize|record|listen|watch)\b/i.test(p);
+    const hasVerb = /\b(make|create|add|play|open|click|type|write|draft|send|post|search|rename|delete|remove|upload|download|schedule|book|order|buy|reply|compose|fill|submit|follow|like|share|save|queue|shuffle|skip|pause|resume|mute|join|leave|accept|decline|sign|enable|disable|rename|edit|insert|select|scroll|drag|drop|hover|expand|collapse|capture|print|export|import|sync|install|launch|quit|organize|sort|filter|merge|split|highlight|format|translate|transcribe|summarize|record|listen|watch)\b/i.test(p);
     if (!hasVerb) return false;
     for (const { pattern } of AGENT_PATTERNS) { if (pattern.test(p)) return true; }
     try {
@@ -379,8 +412,16 @@ async function _compileTaskSteps(prompt, agentId, { conversationContext = null, 
           _taskClassification: routeDecision || {}, llmBackend: _llmBackend,
           sessionId, logger });
         if (_enh?.resolvedMessage && _enh.resolvedMessage !== prompt) {
+          const _origPrompt = prompt;
           prompt = _enh.resolvedMessage;
-          _facts = computePlanFacts({ message: prompt, routeDecision, interactiveUi: true });
+          // Lane evidence reads the USER'S words — the enhancement rewrites
+          // multi-lane asks into a single-screen spec ("In the Google Search
+          // results page, identify relevant information…"), which destroys
+          // the clause ordering multi_lane_compose matches (observed:
+          // "research george washington…write a doc" → enhanced spec →
+          // research.re only matched inside the compose clause → declined →
+          // single_screen_goal emitted a UI takeover instead).
+          _facts = computePlanFacts({ message: prompt, routeDecision, interactiveUi: true, matchText: _origPrompt });
         }
       } catch (_enhErr) {
         logger.info(`[Handoff] pre-emit enhance skipped — ${_enhErr.message}`);
@@ -403,6 +444,16 @@ async function _compileTaskSteps(prompt, agentId, { conversationContext = null, 
         return _emit.steps;
       }
       _uiPrompt = applyRepairRules(_facts, { steps: [{ skill: 'screen.task.agent', args: { prompt: String(prompt || '').trim() } }] }).steps[0].args.prompt;
+    } else if (_facts.hasAttachments) {
+      // Non-interactive ask about an attachment ("compare these models" +
+      // screenshot) — the materialize emit answers from extracted content.
+      // No enhance: a question isn't a UI spec, and rewriting it could
+      // shred the referent (enhanced specs describe screens, not asks).
+      const _emit = applyEmitRules(_facts);
+      if (_emit) {
+        logger.info(`[Handoff] plan-rule ${_emit.ruleId} → ${_emit.steps.length} step(s) [attachment-ask]`);
+        return _emit.steps;
+      }
     }
   } catch (_ruleErr) {
     logger.info(`[Handoff] plan-rules emit skipped — ${_ruleErr.message}`);
@@ -626,13 +677,36 @@ async function execute({ englishPrompt, source, originalPrompt, detectedLanguage
     // reach the stategraph pipeline, not a pre-compiled _skillPlan that would
     // bypass the guards which consume it.
     const _skillEnv = _skillEnvelope(routeDecision);
+    let _compiled = null;
     if (!_skillEnv) {
-      logger.info(`[Handoff] compile skipped — no affirmative task signal (taskType=${routeDecision?.taskType || 'null'} suggestedIntent=${routeDecision?.suggestedIntent || 'null'})`);
+      // The envelope declines query prompts — but an attachment-referenced
+      // ask ("compare these models" + screenshot) still has an affirmative
+      // answer path: materialize the attachment and answer from its content.
+      // The emit consult inside _compileTaskSteps is unreachable here, so it
+      // runs above the gate. Observed: a query-routed screenshot ask fell to
+      // RetrieveMemory+answer, which saw only the "[File:]" chip and replied
+      // it couldn't see the image.
+      try {
+        const { computePlanFacts, applyEmitRules } = require('../../shared/plan-rules.cjs');
+        const _afacts = computePlanFacts({ message: englishPrompt, routeDecision, interactiveUi: null });
+        if (_afacts.hasAttachments) {
+          const _emit = applyEmitRules(_afacts);
+          if (_emit) {
+            logger.info(`[Handoff] plan-rule ${_emit.ruleId} → ${_emit.steps.length} step(s) [attachment-ask pre-gate]`);
+            _compiled = _emit.steps;
+          }
+        }
+      } catch (_emErr) {
+        logger.info(`[Handoff] pre-gate emit consult skipped — ${_emErr.message}`);
+      }
+      if (!_compiled) {
+        logger.info(`[Handoff] compile skipped — no affirmative task signal (taskType=${routeDecision?.taskType || 'null'} suggestedIntent=${routeDecision?.suggestedIntent || 'null'})`);
+      }
     }
     const _canCompile = _skillEnv && !deterministicPlan && !planId && !planTask && !thoughtContext
       && !(Array.isArray(priorResults) && priorResults.length)
       && !(Array.isArray(refs) && refs.length);
-    const _compiled = _canCompile ? await _compileTaskSteps(englishPrompt, agentId, { conversationContext, sessionId, routeDecision, contextBodies }) : null;
+    _compiled = _compiled || (_canCompile ? await _compileTaskSteps(englishPrompt, agentId, { conversationContext, sessionId, routeDecision, contextBodies }) : null);
     if (_compiled) {
       logger.info(`[Handoff] Compiled ${_compiled.length} steps at dispatch — task ${_compiled.map(s => s.skill).join(' → ').slice(0, 160)}`);
       // Persist the plan itself, not just the count — the re-notify sweep

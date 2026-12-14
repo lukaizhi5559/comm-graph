@@ -22,7 +22,7 @@ const fs = require('fs');
 const path = require('path');
 const logger = require('./logger.cjs');
 // Canonical patterns live in shared/text-patterns.cjs — update there, not here.
-const { BARE_AFFIRM_RE, BARE_DECLINE_RE, OFFER_RE, BARE_FOLLOWUPS, CONVERSATION_RECALL_RE, SCREEN_OBSERVATION_RE, DEICTIC_CONTINUATION_RE, ELLIPTICAL_FOLLOWUP_RE, DEVICE_STATE_RE, MEMORY_STORE_DIRECTIVE_RE, isContextDependent, CONTROL_SIGNAL_RE } = require('../../shared/text-patterns.cjs');
+const { BARE_AFFIRM_RE, BARE_DECLINE_RE, OFFER_RE, OFFER_ANSWER_RE, BARE_FOLLOWUPS, CONVERSATION_RECALL_RE, SCREEN_OBSERVATION_RE, DEICTIC_CONTINUATION_RE, ELLIPTICAL_FOLLOWUP_RE, DEVICE_STATE_RE, MEMORY_STORE_DIRECTIVE_RE, isContextDependent, CONTROL_SIGNAL_RE } = require('../../shared/text-patterns.cjs');
 const { isLocalMultiEntityTask } = require('../../shared/context-refs.cjs');
 const _ds = require('../../shared/decision-state.cjs');
 const { deriveRequestText, PLAN_EXISTENCE_RE } = require('../../shared/turn-facts.cjs');
@@ -121,6 +121,14 @@ const _intentListStr = _intentKeys.join(', ');
 // Patterns are canonical in shared/text-patterns.cjs.
 function _lastAssistantTurn(conversationContext) {
   if (typeof conversationContext !== 'string') return '';
+  // Canonical pending-offer line (write-time offerText) wins — deterministic,
+  // immune to clipping; else fall back to the clipped Assistant turn, which
+  // still carries the trailing offer via head+tail rendering.
+  const offers = conversationContext.match(/Assistant offer: "([^\n]*)"/g);
+  if (offers && offers.length) {
+    const m = offers[offers.length - 1].match(/^Assistant offer: "(.*)"$/);
+    if (m && m[1]) return m[1];
+  }
   const matches = conversationContext.match(/Assistant: ([^\n]*)/g);
   if (!matches || matches.length === 0) return '';
   return matches[matches.length - 1].replace(/^Assistant: /, '');
@@ -304,17 +312,30 @@ async function classify(englishText, conversationContext, opts = {}) {
 
   const normalized = englishText.toLowerCase().trim()
     .replaceAll('?', '').replaceAll('!', '').replaceAll('.', '').trim();
-  // Offer-consent: bare affirmation + last assistant turn was an offer → handoff
-  // (the user is asking us to DO the offered action, not just chatting).
-  if (conversationContext && BARE_AFFIRM_RE.test(normalized)) {
-    const lastAsst = _lastAssistantTurn(conversationContext);
-    if (lastAsst && OFFER_RE.test(lastAsst)) {
-      logger.info('[Classify] Offer-consent guard → handoff', {
+  // Offer-consent: bare affirmation + last assistant turn was an offer.
+  // Shape split — an ACTION offer ("want me to set it up?") means "do the
+  // offered thing" → handoff; an ANSWER offer ("walk you through that?") is
+  // conversational content the quick lane delivers directly now that the
+  // offer survives history clipping — a bare-"yes" handoff would arrive
+  // uncompiled (taskType=ambiguous → no affirmative task signal) and force
+  // the stategraph to re-derive the referent (observed incident).
+  const _lastAsst = conversationContext ? _lastAssistantTurn(conversationContext) : '';
+  const _offerShape = OFFER_RE.test(_lastAsst)
+    ? (OFFER_ANSWER_RE.test(_lastAsst) ? 'answer' : 'action')
+    : null;
+  if (conversationContext && BARE_AFFIRM_RE.test(normalized) && _offerShape) {
+    if (_offerShape === 'answer') {
+      logger.info('[Classify] Offer-consent (answer-shaped) → general_quick', {
         inputPreview: englishText.substring(0, 60),
-        offerPreview: lastAsst.substring(0, 80),
+        offerPreview: _lastAsst.substring(0, 80),
       });
-      return { intent: 0, intentName: 'handoff', confidence: 0.9, source: 'offer_consent_guard' };
+      return { intent: 1, intentName: 'general_quick', confidence: 0.9, source: 'offer_consent_answer' };
     }
+    logger.info('[Classify] Offer-consent guard → handoff', {
+      inputPreview: englishText.substring(0, 60),
+      offerPreview: _lastAsst.substring(0, 80),
+    });
+    return { intent: 0, intentName: 'handoff', confidence: 0.9, source: 'offer_consent_guard' };
   }
 
   // Offer-echo consent — a short non-affirmative reply to an assistant offer
@@ -323,27 +344,29 @@ async function classify(englishText, conversationContext, opts = {}) {
   // Without this, the reply routes on naked lexical content ("search" →
   // web_search → a public SERP for the resolved subject — observed). Bare
   // declines/follow-ups keep their lanes below; anything longer than a
-  // short echo is a new request. OFFER_RE only proposes — the verdict
-  // decides (AGENTS.md).
+  // short echo is a new request. ACTION offers only — a reply to an ANSWER
+  // offer routes on its own merits with the offer visible in context
+  // (a follow-up question about the offer isn't consent). OFFER_RE only
+  // proposes — the verdict decides (AGENTS.md).
   if (conversationContext && !BARE_AFFIRM_RE.test(normalized)
       && !BARE_DECLINE_RE.test(normalized) && !BARE_FOLLOWUPS.has(normalized)
+      && _offerShape === 'action'
       && (opts.facts?.wordCount ?? normalized.split(/\s+/).length) <= 8) {
-    const lastAsst = _lastAssistantTurn(conversationContext);
-    if (lastAsst && OFFER_RE.test(lastAsst)) {
+    {
       const _oeV = await require('./decision.cjs').confirmJudgment({
         site: 'offer-echo',
         question: 'The assistant just offered to do something for the user. Does the user\'s reply ACCEPT the offer — telling the assistant to perform the offered action, possibly by repeating the action in their own words (e.g. "search for it" after "want me to search your computer?")? Answer NO for questions about the offer, declines, or new unrelated requests.',
         state: _ds.buildDecisionState({
           site: 'offer-echo',
           message: englishText,
-          extras: [`Assistant offer: "${lastAsst.substring(0, 200)}"`],
+          extras: [`Assistant offer: "${_lastAsst.substring(0, 200)}"`],
         }),
       });
       logger.info(`[semantic-gate-evidence] site=offer-echo verdict=${_oeV || 'null'} input=${englishText.substring(0, 60)}`);
       if (_oeV === 'YES') {
         logger.info('[Classify] Offer-echo consent → handoff', {
           inputPreview: englishText.substring(0, 60),
-          offerPreview: lastAsst.substring(0, 80),
+          offerPreview: _lastAsst.substring(0, 80),
         });
         return { intent: 0, intentName: 'handoff', confidence: 0.85, source: 'offer_echo_guard' };
       }

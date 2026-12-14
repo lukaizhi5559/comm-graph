@@ -41,7 +41,7 @@ const { toEnglish, fromEnglish, normalizeLanguage } = require('./translate.cjs')
 const { buildSystemPrompt, fetchOverlay, fetchMoodContext } = require('./persona.cjs');
 const { classify, INTENTS, GRAPH_ONLY_INTENTS } = require('./classify.cjs');
 const { sanitizeContext, isRoutingPromise, stripRoutingPromises } = require('./refusal.cjs');
-const { FILE_REF_TAG_LINE_RE, ATTACHMENT_TAG_RE, LIVE_PAGE_REF_RE, isLocalFileEdit, NAMED_APP_RE, BARE_AFFIRM_RE, BARE_DECLINE_RE } = require('../../shared/text-patterns.cjs');
+const { FILE_REF_TAG_LINE_RE, ATTACHMENT_TAG_RE, LIVE_PAGE_REF_RE, LOG_FILE_ASK_RE, isLocalFileEdit, NAMED_APP_RE, BARE_AFFIRM_RE, BARE_DECLINE_RE, deriveOfferText } = require('../../shared/text-patterns.cjs');
 const { computeTurnFacts, deriveRequestText } = require('../../shared/turn-facts.cjs');
 const { replaceVocalizationTags, createVocalizationMapper } = require('../../shared/vocalization-tags.cjs');
 const { execute: generalQuick } = require('./nodes/generalQuick.cjs');
@@ -1061,13 +1061,42 @@ agentLock.setLockBroadcast((lockState) => {
 const _conversationHistory = [];
 const MAX_HISTORY = 6;
 
+// Clip a turn for judgment-facing history. Assistant answers END with their
+// pending offer/question — a bare head truncation hid exactly that segment
+// from OFFER_RE/offer-echo and the reply LLM (observed: "yes" after a
+// "walk you through that?" offer → "I'm listening — what would you like
+// help with?"). Collapse newlines so rendered "User:/Assistant:" lines stay
+// single-line (multi-line content breaks _lastAssistantTurn's per-line match
+// and sanitizeContext's line-wise refusal filter), and keep head+tail —
+// the ask up front, the pending offer at the end; the middle is the least
+// load-bearing slice and contextBodies carries full prior answers.
+function _clipTurn(text, cap = 200) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (t.length <= cap) return t;
+  const head = Math.round(cap * 0.55);
+  const tailCap = cap - head - 3;
+  let tailStart = t.length - tailCap;
+  // Snap the tail to the final sentence boundary when it's close — a pending
+  // offer/question must survive WHOLE, not clipped mid-phrase (a tail that
+  // starts at "like me to walk you through" still hides "would you" from
+  // OFFER_RE). Bounded extension; a huge final sentence takes the plain cut.
+  let bStart = -1;
+  for (const m of t.matchAll(/[.!?] /g)) bStart = m.index + 2;
+  if (bStart > head + 3 && t.length - bStart <= tailCap + 60) tailStart = bStart;
+  return t.slice(0, head) + ' … ' + t.slice(tailStart);
+}
+
 function _addTurn(userText, assistantText, intent) {
   _conversationHistory.push({
-    user: userText.substring(0, 200),
+    user: _clipTurn(userText),
     // The ask is canonicalized at write time — downstream judgments about
     // this turn read requestText, not the full paste (AGENTS.md).
-    requestText: deriveRequestText(userText || '').substring(0, 200),
-    assistant: (assistantText || '').substring(0, 200),
+    requestText: _clipTurn(deriveRequestText(userText || '')),
+    assistant: _clipTurn(assistantText),
+    // Assistant-side analog of requestText — the pending offer/question the
+    // reply ended with, stored as state so consent guards never re-mine
+    // clipped transcript (assistant-side AGENTS.md rule).
+    offerText: deriveOfferText(assistantText),
     intent, ts: Date.now(),
   });
   if (_conversationHistory.length > MAX_HISTORY) _conversationHistory.shift();
@@ -1076,7 +1105,8 @@ function _addTurn(userText, assistantText, intent) {
 function _formatContext() {
   return _conversationHistory
     .slice(-3)
-    .map(t => `User: ${t.requestText || t.user}\nAssistant: ${t.assistant || ''}`)
+    .map(t => `User: ${t.requestText || t.user}\nAssistant: ${t.assistant || ''}`
+      + (t.offerText ? `\nAssistant offer: "${t.offerText}"` : ''))
     .join('\n');
 }
 
@@ -1138,7 +1168,15 @@ function _listSessionMessages(sessionId) {
               const scoped = m.sender === 'user'
                 ? (m.metadata?.requestText || deriveRequestText(full) || full)
                 : full;
-              return `${m.sender === 'user' ? 'User' : 'Assistant'}: ${scoped.substring(0, 200)}`;
+              // Persisted pending offer/question (write-time deriveOfferText)
+              // surfaces as a canonical line — the consent guards and the
+              // reply LLM read it even when the turn itself is clipped
+              // (legacy rows without the field fall back to the head+tail
+              // clip, which preserves the trailing offer).
+              const offerLine = m.sender === 'assistant' && m.metadata?.offerText
+                ? `\nAssistant offer: "${_clipTurn(m.metadata.offerText, 220)}"`
+                : '';
+              return `${m.sender === 'user' ? 'User' : 'Assistant'}: ${_clipTurn(scoped)}${offerLine}`;
             })
             .join('\n');
           // Context bodies — the FULL shared material ([Highlighted:]/[Context:]
@@ -1307,7 +1345,11 @@ function _logConversationTurn(userText, assistantText, intentName, preRoutedSess
       _post('message.add', { sessionId: preRoutedSessionId, text: userText, sender: 'user', metadata: { source: 'comms-graph', intent: intentName, timestamp: ts, ...(requestText ? { requestText } : {}) } });
     }
     if (assistantText) {
-      _post('message.add', { sessionId: preRoutedSessionId, text: assistantText, sender: 'assistant', metadata: { source: 'comms-graph', intent: intentName, timestamp: ts, ..._searchMd } });
+      // offerText — the assistant-side analog of the user turn's requestText:
+      // the pending offer/question the reply ended with (consent guards and
+      // history renderers read it instead of mining clipped text — AGENTS.md).
+      const _offerText = deriveOfferText(assistantText);
+      _post('message.add', { sessionId: preRoutedSessionId, text: assistantText, sender: 'assistant', metadata: { source: 'comms-graph', intent: intentName, timestamp: ts, ..._searchMd, ...(_offerText ? { offerText: _offerText } : {}) } });
     }
     return;
   }
@@ -1334,7 +1376,8 @@ function _logConversationTurn(userText, assistantText, intentName, preRoutedSess
         if (!sessionId) return;
         _post('message.add', { sessionId, text: userText, sender: 'user', metadata: { source: 'comms-graph', intent: intentName, timestamp: ts, ...(requestText ? { requestText } : {}) } });
         if (assistantText) {
-          _post('message.add', { sessionId, text: assistantText, sender: 'assistant', metadata: { source: 'comms-graph', intent: intentName, timestamp: ts, ..._searchMd } });
+          const _offerText = deriveOfferText(assistantText);
+          _post('message.add', { sessionId, text: assistantText, sender: 'assistant', metadata: { source: 'comms-graph', intent: intentName, timestamp: ts, ..._searchMd, ...(_offerText ? { offerText: _offerText } : {}) } });
         }
       } catch (_) {}
     });
@@ -1980,10 +2023,12 @@ async function processMessage(args) {
   // context — the envelope (same classification the graph consumes, started
   // in parallel at ingress) is the authority on whether the prompt is really
   // a standalone public-web lookup / screen display:
-  //   intent 8 vetoes on any task/follow-up/service/clarification signal —
-  //   "search for it" (a pronoun follow-up) or "search my downloads" are not
-  //   public-web queries. 'ambiguous' keeps the pin — a vague standalone
-  //   lookup is exactly what a SERP answers.
+  //   intent 8 vetoes on any task/unresolved-follow-up/service/clarification
+  //   signal — "search for it" (a pronoun follow-up with no resolved target)
+  //   or "search my downloads" are not public-web queries. A RESOLVED
+  //   followUpTarget keeps the pin — query-context prepends it so the SERP
+  //   answers about the right subject. 'ambiguous' keeps the pin — a vague
+  //   standalone lookup is exactly what a SERP answers.
   //   intent 7 vetoes ONLY on signals naming a different surface — service,
   //   DOM work, file/message/schedule/browser taskTypes ("show my calendar on
   //   screen" needs gathered data a capture can't provide). local_system /
@@ -1996,7 +2041,7 @@ async function processMessage(args) {
     _routeDecision = _routeDecision || await _routeDecisionP;
     if (_routeDecision) {
       const _vetoSignals = intent === 8
-        ? (_routeDecision.isFollowUp === true
+        ? ((_routeDecision.isFollowUp === true && !_routeDecision.followUpTarget)
             || !!_routeDecision.targetService
             || _routeDecision.needsClarification === true
             || (_routeDecision.taskType && !['query', 'ambiguous'].includes(_routeDecision.taskType)
@@ -2361,10 +2406,12 @@ async function processMessage(args) {
 
   // Deterministic log-read fast path — "check the X log / show me the logs"
   // answers from real log data (run visibly in the diagnosis pane) regardless
-  // of how the classifier routed the message. Only fires on an explicit
-  // "log" mention in the ASK — a pasted block that merely mentions logs
-  // isn't a request for the log file.
-  if (turnFacts.logMention && /\blogs?\b/i.test(turnFacts.requestText || '')) {
+  // of how the classifier routed the message. Only fires on explicit
+  // log-FILE vocabulary in the ASK — a bare "log" token isn't enough: "log
+  // into my work computer" is a login question, not a log-file request
+  // (observed: it dumped main.log). A pasted block that merely mentions
+  // logs isn't a request either — the gate reads requestText.
+  if (turnFacts.logMention && LOG_FILE_ASK_RE.test(turnFacts.requestText || '')) {
     try {
       const { probeLog } = require('./nodes/statusCheck.cjs');
       const lp = await probeLog(englishText);
@@ -3299,4 +3346,4 @@ process.on('SIGTERM', () => _shutdown('SIGTERM'));
 process.on('SIGINT', () => _shutdown('SIGINT'));
 }
 
-module.exports = { server, processMessage, _isRulePhrase, _RULE_WEAK_RE, _authorRule, _handleLoopBack, _loopBackAttempts, _focusState, _evidenceSentence, _addTurn, _formatContext, _listSessionMessages, _logConversationTurn };
+module.exports = { server, processMessage, _isRulePhrase, _RULE_WEAK_RE, _authorRule, _handleLoopBack, _loopBackAttempts, _focusState, _evidenceSentence, _addTurn, _formatContext, _listSessionMessages, _logConversationTurn, _clipTurn };
